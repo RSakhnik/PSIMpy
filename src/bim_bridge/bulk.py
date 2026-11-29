@@ -10,7 +10,7 @@ import tempfile
 import uuid
 from ._transport_identity import checkpoint_identity
 from .errors import BimBridgeError, IncompleteResult
-from .types import Condition, guid, element_payload
+from .types import Condition, guid, element_payload, utc
 from ._batch_request import ExportSnapshot, _checked, _export_snapshot, _run
 from ._files import _atomic_json, publish
 from ._paging import iter_search_pages
@@ -38,7 +38,12 @@ def _batch_complete(operation, payload, result):
     if operation == 'get-element-relations' and any(e.get('ChildrenTruncated') for e in rows):
         return False
     expected_version = payload.get('ModelVersionUtc')
-    return not expected_version or result.get('ModelVersionUtc') == expected_version
+    if expected_version is None:
+        return True
+    try:
+        return utc(result.get('ModelVersionUtc')) == utc(expected_version)
+    except (ValueError, OverflowError):
+        return False
 
 class Checkpoints:
     """Одна папка — один снимок выгрузки. Для свежих данных создайте новую папку."""

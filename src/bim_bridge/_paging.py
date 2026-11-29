@@ -6,7 +6,7 @@ from ._transport_identity import paging_identity
 from ._batch_request import _checked, _export_snapshot, _run
 from ._files import _atomic_json
 from .errors import BimBridgeError, IncompleteResult
-from .types import Condition, guid
+from .types import Condition, guid, utc
 
 
 def iter_search_pages(client, model_key, part_ids=None, *, conditions=(), logical_operator='And',
@@ -124,7 +124,7 @@ def iter_search_complete(client, model_key, part_ids=None, *, conditions=(),
                 _atomic_json(path, state)
                 continue
             version = page['ModelVersionUtc']
-            if state['ModelVersionUtc'] and version != state['ModelVersionUtc']:
+            if state['ModelVersionUtc'] and utc(version) != utc(state['ModelVersionUtc']):
                 emit('model_changed', Success=False, ErrorCode='MODEL_CHANGED')
                 raise BimBridgeError('MODEL_CHANGED', 'Model version changed during search')
             previous_worker = state.get('CursorWorkerInstanceId') or state.get('PreviousWorkerInstanceId')

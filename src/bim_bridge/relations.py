@@ -8,7 +8,7 @@ from ._batch_request import ExportSnapshot
 from ._files import _atomic_json
 from .bulk import iter_relations
 from .errors import IncompleteResult
-from .types import element_payload, guid
+from .types import element_payload, guid, utc
 
 
 def _key(element):
@@ -48,7 +48,8 @@ def walk_relations(client, model_key, start_elements, *, direction='children', o
         if stored_identity != identity and stored_identity != relations_identity(
                 transport, *identity_parameters, intermediate=True):
             raise ValueError('Traversal state belongs to different inputs or options')
-        if model_version_utc and state.get('ModelVersionUtc') and state['ModelVersionUtc'] != model_version_utc:
+        if (model_version_utc and state.get('ModelVersionUtc')
+                and utc(state['ModelVersionUtc']) != utc(model_version_utc)):
             raise ValueError('Traversal state belongs to another model version')
     else:
         state = {'Identity': identity, 'Queue': starts, 'Visited': [],
