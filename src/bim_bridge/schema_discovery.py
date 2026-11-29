@@ -6,7 +6,8 @@ import re
 import time
 
 from ._paging import iter_search_complete
-from .bulk import _atomic_json, iter_properties
+from ._files import _atomic_json
+from .bulk import iter_properties
 from .errors import BimBridgeError, IncompleteResult
 from .types import Condition, guid
 

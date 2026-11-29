@@ -1,10 +1,12 @@
 """Resumable traversal of model relations."""
 from collections import deque
-import hashlib
 import json
 from pathlib import Path
 
-from .bulk import ExportSnapshot, _atomic_json, iter_relations
+from ._transport_identity import relations_identity
+from ._batch_request import ExportSnapshot
+from ._files import _atomic_json
+from .bulk import iter_relations
 from .errors import IncompleteResult
 from .types import element_payload, guid
 
@@ -36,15 +38,15 @@ def walk_relations(client, model_key, start_elements, *, direction='children', o
             starts.append(payload)
             start_keys.add(key)
     transport = getattr(client, '_http', None)
-    source = (getattr(transport, 'base_url', None),
-              hashlib.sha256(str(getattr(transport, '_token', '')).encode()).hexdigest()
-              if transport is not None else None)
-    identity = hashlib.sha256(json.dumps([source, model_key, starts, direction, order, options],
-                                          sort_keys=True, default=str).encode()).hexdigest()
+    identity_parameters = (model_key, starts, direction, order, options)
+    identity = relations_identity(transport, *identity_parameters)
     path = Path(state_path) if state_path else None
     if path and path.exists():
         state = json.loads(path.read_text(encoding='utf-8'))
-        if state.get('Identity') != identity:
+        stored_identity = state.get('Identity')
+        # Accept the short-lived Unicode encoding only for the exact same inputs.
+        if stored_identity != identity and stored_identity != relations_identity(
+                transport, *identity_parameters, intermediate=True):
             raise ValueError('Traversal state belongs to different inputs or options')
         if model_version_utc and state.get('ModelVersionUtc') and state['ModelVersionUtc'] != model_version_utc:
             raise ValueError('Traversal state belongs to another model version')

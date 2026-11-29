@@ -16,6 +16,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from ._rpc_telemetry import notify_observer, record_attempt
 from .errors import BimBridgeError
 
 
@@ -97,10 +98,9 @@ class PilotTransport:
                          ClientRequestId=request.get('clientRequestId') if isinstance(request,dict) else None,
                          ModelKey=request.get('targetModelKey') if isinstance(request,dict) else None,
                          StartTime=began,EndTime=datetime.now(timezone.utc).isoformat())
-            recorder=getattr(self,'telemetry',None)
-            if recorder:recorder(dict(event))
+            record_attempt(self, event)
             journal=getattr(self,'journal',None)
-            if journal:journal(event)
+            notify_observer(journal, event)
         lock_started=time.perf_counter_ns()
         with self._lock:
             lock_wait_ms=(time.perf_counter_ns()-lock_started)/1e6

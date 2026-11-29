@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -42,6 +43,18 @@ class ResumeTests(unittest.TestCase):
             with self.assertRaises(BimBridgeError) as caught: self.download()
         self.assertEqual(caught.exception.code, 'TRANSPORT_ERROR')
         self.assertEqual(self.path.with_name('output.inprogress').read_bytes(), self.data[:3])
+    def test_resume_range_from_checkpoint_written_by_control_revision(self):
+        fixtures = Path(__file__).with_name("fixtures")
+        for suffix in (".inprogress", ".download.json"):
+            shutil.copyfile(fixtures / ("http-output" + suffix), self.path.with_name("output" + suffix))
+        response = Response(self.data[3:], 206, {"Content-Range": "bytes 3-17/18"})
+        with patch.object(self.http, "open", return_value=response) as request:
+            self.download()
+        request.assert_called_once()
+        self.assertEqual(request.call_args.kwargs["headers"]["Range"], "bytes=3-")
+        self.assertEqual(self.path.read_bytes(), self.data)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
     def test_resume_range_after_restart_and_atomic_destination(self):
         self.path.write_bytes(b'previous destination')
         with patch.object(self.http, 'open', return_value=Response(self.data, interrupt=True)):

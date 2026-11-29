@@ -1,0 +1,10 @@
+{
+  "manager": {
+    "url": "https://github.com/RSakhnik/PSIM_BIM_Workers_Manager.git",
+    "revision": "c70d5370f3f948de24d841f811e29ad1a395e23d"
+  },
+  "worker": {
+    "url": "https://github.com/RSakhnik/AdvancedTools-PSIM_ADMIN-.git",
+    "revision": "5e4b89d9f085afd94682e6b3d74bb435aea0e9bf"
+  }
+}

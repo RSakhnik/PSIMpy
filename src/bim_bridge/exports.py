@@ -7,7 +7,9 @@ from pathlib import Path
 import uuid
 import time
 
-from .bulk import ExportSnapshot, _atomic_json
+from ._transport_identity import artifact_identity
+from ._batch_request import ExportSnapshot
+from ._files import _atomic_json
 from .errors import BimBridgeError, IncompleteResult
 from .types import Condition, element_payload, guid, utc
 
@@ -97,7 +99,7 @@ def export_artifact(client,operation,payload,destination,*,timeout=None,on_statu
     destination=Path(destination)
     destination.parent.mkdir(parents=True,exist_ok=True)
     state_path=destination.with_name(destination.name+'.export.json')
-    identity=hashlib.sha256(json.dumps([client._http.base_url,client._http._token,operation,payload,options],sort_keys=True).encode()).hexdigest()
+    identity=artifact_identity(client._http, operation, payload, options)
     if state_path.exists():
         try:state=json.loads(state_path.read_text(encoding='utf-8'))
         except (ValueError,OSError) as error:raise BimBridgeError('INTEGRITY_ERROR','Состояние export повреждено') from error

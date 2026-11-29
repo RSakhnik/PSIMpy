@@ -49,6 +49,26 @@ class ClientTests(unittest.TestCase):
         if path.endswith('/workers'):return 200,{}, []
         if path.endswith('/result'):return 200,{}, {'Elements':[], 'Truncated':False}
         return 200,{}, {'TaskId':ID,'State':'COMPLETED'}
+    def test_failing_telemetry_cannot_change_http_result_or_retry_budget(self):
+        client = BimBridge(self.url, token="test-secret", retries=1, retry_base=.001)
+        failures = []
+        def observer(event):
+            failures.append(event["Success"])
+            raise OSError("observer failure")
+        client._http.telemetry = observer
+        with self.assertLogs("bim_bridge._rpc_telemetry", level="WARNING") as warnings:
+            self.assertEqual(client.health(), {"Ready": True})
+            self.assertEqual(len(self.calls), 1)
+            self.calls.clear()
+            type(self).handler = staticmethod(
+                lambda *args: (503, {}, {"Error": {"Code": "ORIGINAL", "Message": "unavailable"}}))
+            with self.assertRaises(BimBridgeError) as caught:
+                client.health()
+        self.assertEqual(caught.exception.code, "ORIGINAL")
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(failures, [True, False, False])
+        self.assertEqual(len(warnings.output), 3)
+
     def test_health_workers_auth(self):
         self.assertTrue(self.client.health()['Ready']);self.assertEqual(self.client.workers(),[])
         self.assertEqual(self.calls[0][2]['X-Api-Token'],'test-secret')

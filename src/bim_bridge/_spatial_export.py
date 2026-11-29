@@ -8,9 +8,11 @@ from pathlib import Path
 import tempfile
 import uuid
 
-from .bulk import _atomic_json, _export_snapshot
+from ._transport_identity import spatial_identity
+from ._batch_request import _export_snapshot
+from ._files import _atomic_json
 from .errors import BimBridgeError, IncompleteResult, TaskFailed
-from .spatial import OPERATION, _batch_size, _inputs, _options, _pair
+from ._spatial_contract import OPERATION, _batch_size, _inputs, _options, _pair
 from .types import guid, utc
 
 
@@ -148,7 +150,7 @@ def export_files(client, model_key, elements, directory, *, batch_size=None,
         raise ValueError('ClientRequestId создаётся отдельно для каждого пакета. Используйте сохранённый каталог выгрузки.')
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    parameters = {'Identity': _key([client._http.base_url, client._http._token]),
+    parameters = {'Identity': spatial_identity(client._http),
                   'ModelKey': model_key, 'IncludeDescendants': include_descendants,
                   'IncludeMeshes': include_meshes, 'BatchSize': size}
     manifest_path = directory/'manifest.json'

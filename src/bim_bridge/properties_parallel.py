@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from .bulk import _atomic_json
+from ._files import _atomic_json
 from .errors import BimBridgeError, IncompleteResult
 from .exports import export_elements
 from .parallel import _pin

@@ -7,31 +7,14 @@ import os
 from pathlib import Path
 import re
 import tempfile
-import time
 import uuid
-import warnings
+from ._transport_identity import checkpoint_identity
 from .errors import BimBridgeError, IncompleteResult
 from .types import Condition, guid, element_payload
-from ._files import publish
-
-def _atomic_json(path, value):
-    fd, temp = tempfile.mkstemp(prefix=".checkpoint-", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False)
-            stream.flush(); os.fsync(stream.fileno())
-        for attempt in range(6):
-            try:
-                os.replace(temp, path)
-                break
-            except PermissionError:
-                if os.name != 'nt' or attempt == 5:
-                    raise
-                time.sleep(.02 * (attempt + 1))
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
-
+from ._batch_request import ExportSnapshot, _checked, _export_snapshot, _run
+from ._files import _atomic_json, publish
+from ._paging import iter_search_pages
+from ._spatial_contract import _complete
 
 def _batch_complete(operation, payload, result):
     """Whether a result may be reused as a complete batch response."""
@@ -62,7 +45,7 @@ class Checkpoints:
     def __init__(self, client, directory):
         self.client = client
         # Не смешиваем результаты разных серверов/токенов. Сам токен не сохраняется.
-        identity = hashlib.sha256((client._http.base_url + '\0' + client._http._token).encode()).hexdigest()
+        identity = checkpoint_identity(client._http)
         self.directory = Path(directory) / identity
         self.directory.mkdir(parents=True, exist_ok=True)
 
@@ -93,7 +76,6 @@ class Checkpoints:
                     raise
                 result = None
             if spatial:
-                from .spatial import _complete
                 if result is not None and not _complete(result, payload['ElementIds']):
                     refresh_completed = True
                 usable = result is not None and not refresh_completed
@@ -138,7 +120,6 @@ class Checkpoints:
                         mark_incomplete()
                     raise
             if spatial:
-                from .spatial import _complete
                 if not _complete(result, payload['ElementIds']):
                     state['spatial_incomplete'] = True
                     _atomic_json(state_path, state)
@@ -169,58 +150,10 @@ def select_parts(context, *, project=None, name_contains=None, model_key=None, a
                 seen.add(key)
     return found
 
-def _run(client, checkpoints, operation, payload, model_key, options):
-    if checkpoints is not None and checkpoints.client is not client:
-        raise ValueError("Checkpoints принадлежит другому клиенту")
-    runner = checkpoints.run if checkpoints else client.run
-    return runner(operation, payload, target_model_key=model_key, **options)
-
-def _checked(result):
-    if result.get('FailedElementIds') or result.get('ElementErrors') or result.get('Warnings'):
-        raise IncompleteResult("Ответ содержит пропуски или предупреждения. Подробности: exception.result", result)
-    return result
-
-
 def _strict_batch(operation, payload, result):
     if not _batch_complete(operation, payload, result):
         raise IncompleteResult('Пакет неполный, содержит повторяющиеся или посторонние ID', result)
     return result
-
-class ExportSnapshot:
-    """Share one instance between search, properties and relations in an export."""
-    def __init__(self, model_version_utc=None):
-        from .types import utc
-        self.version = utc(model_version_utc) if model_version_utc else None
-        self.verified = False
-        self._warned = False
-
-    def payload(self, payload):
-        return dict(payload, ModelVersionUtc=self.version) if self.version else payload
-
-    def accept(self, result):
-        from .types import utc
-        version = result.get('ModelVersionUtc')
-        if not version:
-            self.verified = False
-            result['SnapshotVerified'] = False
-            if not self._warned:
-                warnings.warn('Worker did not report ModelVersionUtc; snapshot consistency is unverified.', RuntimeWarning, stacklevel=3)
-                self._warned = True
-            if self.version:
-                raise IncompleteResult('Worker did not confirm the requested snapshot', result)
-            return result
-        version = utc(version)
-        if self.version and version != self.version:
-            raise BimBridgeError('MODEL_CHANGED', 'Export snapshot changed; restart the export', retryable=True)
-        self.version, self.verified = version, True
-        result['SnapshotVerified'] = True
-        return result
-
-def _export_snapshot(snapshot, version):
-    snapshot = snapshot or ExportSnapshot(version)
-    if version:
-        snapshot.accept({'ModelVersionUtc': version})
-    return snapshot
 
 def _ifc_id(value):
     alphabet = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$'
@@ -239,7 +172,6 @@ def iter_search_elements(client, model_key, part_ids, *, conditions=(), max_resu
     """
     supports=getattr(client,'supports',None)
     if supports is not None and supports('paged-search-v2',model_key=model_key):
-        from ._paging import iter_search_pages
         for page in iter_search_pages(client,model_key,part_ids,conditions=conditions,page_size=max_results,
                 max_pages=max_queries,checkpoints=checkpoints,snapshot=snapshot,model_version_utc=model_version_utc,**options):
             for element in page['Elements']:

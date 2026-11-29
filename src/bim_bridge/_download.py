@@ -13,6 +13,7 @@ import re
 import tempfile
 import time
 
+from ._transport_identity import checkpoint_identity
 from .errors import BimBridgeError
 from ._files import publish
 
@@ -60,7 +61,7 @@ def download_resumable(http, path, destination, metadata, *, overwrite, decompre
     partial = destination.with_name(destination.name + '.inprogress')
     state_path = destination.with_name(destination.name + '.download.json')
     etag = metadata.get('ETag') or '"sha256-' + sha + '"'
-    identity = {'Source': hashlib.sha256((http.base_url + path + '\0' + http._token).encode()).hexdigest(),
+    identity = {'Source': checkpoint_identity(http, path),
                 'TotalLength': length, 'Sha256': sha, 'ETag': etag,
                 'ContentEncoding': metadata.get('ContentEncoding'), 'Decompress': decompress}
     count = 0

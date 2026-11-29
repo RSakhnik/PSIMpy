@@ -4,6 +4,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 import time
 import uuid
+from ._rpc_telemetry import RpcObservation, notify_observer
+from ._spatial_contract import _options, _payload
+from ._transport_identity import redact
 from .errors import BimBridgeError, TaskFailed, TaskTimeout
 from .transport import Transport
 from .types import Condition, guid, utc, element_payload
@@ -39,7 +42,7 @@ class Task:
                 return status
             if state in FAILED_STATES:
                 error = status.get("TaskError") or {}
-                raise TaskFailed(error.get("Code", state), str(error.get("Message", state)).replace(self.client._http._token, "[REDACTED]"),
+                raise TaskFailed(error.get("Code", state), redact(self.client._http, error.get("Message", state)),
                                  retryable=bool(error.get("IsRetryable")), task_id=self.id)
             if time.monotonic() >= deadline:
                 if cancel_on_timeout:
@@ -54,24 +57,9 @@ class Task:
     def download(self, destination, *, overwrite=False, decompress=False, progress=None, resume=True, telemetry=None):
         sink = telemetry.get('RpcEventSink') if telemetry is not None else None
         if sink:
-            started = time.perf_counter_ns(); start_time = datetime.now(timezone.utc).isoformat()
-            attempts = []; self.client._http.telemetry = attempts.append
-            error = None
-            try:
+            with RpcObservation('GetResultMetadata', sink, TaskId=self.id) as observation:
+                observation.bind(self.client._http)
                 metadata = self.metadata()
-            except Exception as exc:
-                error = exc
-                raise
-            finally:
-                self.client._http.telemetry = None
-                sink(dict(Operation='GetResultMetadata', TaskId=self.id, StartTime=start_time,
-                          EndTime=datetime.now(timezone.utc).isoformat(),
-                          WallMs=(time.perf_counter_ns()-started)/1e6,
-                          AttemptCount=len(attempts) or 1, RetryCount=max(0,len(attempts)-1),
-                          RetryWaitMs=sum(a.get('RetryWaitMs',0) for a in attempts),
-                          Success=error is None,
-                          ErrorCode=getattr(error,'code',type(error).__name__) if error else None,
-                          TransportType=type(self.client._http).__name__, Attempts=attempts))
         else:
             metadata = self.metadata()
         expiry = metadata.get('ExpiresAtUtc')
@@ -195,7 +183,7 @@ class BimBridge:
                 delay = self._http._retry_delay(attempt)
                 journal = getattr(self._http, 'journal', None)
                 if journal:
-                    journal(dict(EventType='submit_retry', Operation='SubmitTask',
+                    notify_observer(journal, dict(EventType='submit_retry', Operation='SubmitTask',
                                  OperationId=request_id, ClientRequestId=request_id,
                                  ModelKey=body['targetModelKey'], Attempt=attempt+1,
                                  RetryCount=attempt+1, RetryWaitMs=delay*1000,
@@ -247,7 +235,6 @@ class BimBridge:
     def get_spatial_data(self, model_key, elements, *, include_descendants=False,
                          include_meshes=False, model_version_utc=None, **options):
         """Габариты и опциональные меши в исходном масштабе SDK, до 100 элементов."""
-        from .spatial import _payload, _options
         payload = _payload(model_key, elements, include_descendants, include_meshes, model_version_utc)
         return self.run("get-element-spatial-data", payload, target_model_key=guid(model_key), **_options(options))
     get_element_spatial_data = get_spatial_data

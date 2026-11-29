@@ -1,10 +1,10 @@
 """Negotiated opaque-cursor iteration; regexp partitioning remains legacy only."""
-import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from .bulk import _checked, _export_snapshot, _run
-from .bulk import _atomic_json
+from ._transport_identity import paging_identity
+from ._batch_request import _checked, _export_snapshot, _run
+from ._files import _atomic_json
 from .errors import BimBridgeError, IncompleteResult
 from .types import Condition, guid
 
@@ -62,12 +62,7 @@ def iter_search_complete(client, model_key, part_ids=None, *, conditions=(),
     parts = None if part_ids is None else [guid(p) for p in part_ids]
     filters = [c.payload() if isinstance(c, Condition) else c for c in conditions]
     transport = getattr(client, '_http', None)
-    source = (getattr(transport, 'base_url', None),
-              hashlib.sha256(str(getattr(transport, '_token', '')).encode()).hexdigest()
-              if transport is not None else None)
-    identity = hashlib.sha256(json.dumps([source, model_key, parts, filters,
-                                         logical_operator, page_size, options],
-                                         sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+    identity = paging_identity(transport, model_key, parts, filters, logical_operator, page_size, options)
     path = Path(state_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():

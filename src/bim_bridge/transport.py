@@ -13,6 +13,8 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from ._rpc_telemetry import notify_observer, record_attempt
+from ._transport_identity import redact
 from .errors import BimBridgeError
 from ._files import publish
 
@@ -58,7 +60,7 @@ class Transport:
             data = json.loads(response.read(65536))
             error = data.get("Error") or data
             return BimBridgeError(error.get("Code", f"HTTP_{status}"),
-                str(error.get("Message", "Ошибка API")).replace(self._token, "[REDACTED]"),
+                redact(self, error.get("Message", "Ошибка API")),
                 status_code=status, retryable=bool(error.get("IsRetryable", status in (429, 502, 503, 504))))
         except (ValueError, AttributeError, TypeError):
             return BimBridgeError(f"HTTP_{status}", "Ответ сервера не содержит JSON ошибки",
@@ -82,10 +84,9 @@ class Transport:
                          ModelVersionUtc=payload.get('ModelVersionUtc') if isinstance(payload, dict) else None,
                          ClientRequestId=payload.get('clientRequestId') if isinstance(payload, dict) else None,
                          PayloadBytes=len(data) if data is not None else 0)
-            recorder = getattr(self, 'telemetry', None)
-            if recorder: recorder(dict(event))
+            record_attempt(self, event)
             journal = getattr(self, 'journal', None)
-            if journal: journal(event)
+            notify_observer(journal, event)
         for attempt in range(attempts):
             started = time.perf_counter_ns()
             began = datetime.now(timezone.utc).isoformat()
@@ -145,11 +146,11 @@ class Transport:
                 raise BimBridgeError("INVALID_RESPONSE", "Ожидался JSON. Для файла используйте download()") from None
             if isinstance(result, dict) and result.get("Error"):
                 error = result["Error"]
-                raise BimBridgeError(error.get("Code", "API_ERROR"), str(error.get("Message", "Ошибка API")).replace(self._token, "[REDACTED]"), retryable=bool(error.get("IsRetryable")))
+                raise BimBridgeError(error.get("Code", "API_ERROR"), redact(self, error.get("Message", "Ошибка API")), retryable=bool(error.get("IsRetryable")))
         except BimBridgeError as error:
             journal = getattr(self, 'journal', None)
             if opened and journal:
-                journal(dict(EventType='response_validation', OperationId=operation_id,
+                notify_observer(journal, dict(EventType='response_validation', OperationId=operation_id,
                              Operation=method + ' ' + path, Success=False,
                              ErrorCode=error.code, Retryable=error.retryable,
                              ClientRequestId=payload.get('clientRequestId') if isinstance(payload, dict) else None))

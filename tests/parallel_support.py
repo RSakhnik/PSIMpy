@@ -165,6 +165,7 @@ class FakeTask:
             return dict(job)
     def cancel(self):
         with self.client.farm.lock:self.client.farm.jobs[self.id]['State']='CANCELLED'
+        return {'TaskId': self.id, 'State': 'CANCELLED'}
     def metadata(self):
         f=self.client.farm
         with f.lock:
