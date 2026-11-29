@@ -1,5 +1,6 @@
 import json
 import errno
+import os
 from unittest.mock import patch
 from pathlib import Path
 import tempfile
@@ -148,6 +149,224 @@ class ParallelTests(unittest.TestCase):
         resumed=self.start(farm,count=8,element_ids=None).wait(10)
         self.assertTrue(resumed.manifest['Complete'])
         self.assertEqual(len(farm.jobs),8)
+    def test_simultaneous_close_and_cancel_drains_then_cancels(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        farm = self.farm(1, sdk=.002)
+        entered, release = threading.Event(), threading.Event()
+        status = FakeTask.status
+
+        def stalled(task):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release monitor")
+            return status(task)
+
+        with patch.object(FakeTask, "status", stalled):
+            export = self.start(farm, count=5, task_prefetch=1)
+            try:
+                self.assertTrue(entered.wait(5))
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    closer = pool.submit(export.close)
+                    canceler = pool.submit(export.cancel)
+                    try:
+                        self.assertTrue(export._stop.wait(3))
+                        self.assertTrue(export._cancel.wait(3))
+                        self.assertFalse(closer.done())
+                        self.assertFalse(canceler.done())
+                    finally:
+                        release.set()
+                    self.assertIsNone(closer.result(5))
+                    self.assertEqual(canceler.result(5), [])
+            finally:
+                release.set()
+        self.assertEqual(export.manifest["Status"], "CANCELLED")
+        self.assertEqual(len(farm.jobs), 1)
+        self.assertTrue(export.manifest["Shards"][0]["CancelAcknowledged"])
+        self.assertTrue(export._storage.owner.stream.closed)
+
+    def _close_with_pending_task(self, farm, **options):
+        from concurrent.futures import ThreadPoolExecutor
+
+        entered, release = threading.Event(), threading.Event()
+        status = FakeTask.status
+
+        def stalled(task):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release monitor")
+            return status(task)
+
+        with patch.object(FakeTask, "status", stalled):
+            export = self.start(farm, count=5, task_prefetch=1, **options)
+            try:
+                self.assertTrue(entered.wait(5))
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    closing = pool.submit(export.close)
+                    try:
+                        self.assertTrue(export._stop.wait(3))
+                    finally:
+                        release.set()
+                    closing.result(5)
+            finally:
+                release.set()
+        self.assertEqual(export.manifest["Status"], "STOPPED")
+        return export
+
+    def test_cancel_after_close_is_durable_and_repeatable(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        farm = self.farm(1, sdk=.01)
+        export = self._close_with_pending_task(farm)
+        calls = []
+        cancel = FakeTask.cancel
+
+        def tracked(task):
+            calls.append(task.id)
+            return cancel(task)
+
+        with patch.object(FakeTask, "cancel", tracked):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(lambda _: export.cancel(), range(2))), [[], []])
+        export.close()
+        saved = json.loads((Path(self.directory.name) / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["Status"], "CANCELLED")
+        self.assertEqual(calls, [saved["Shards"][0]["TaskId"]])
+        with self.assertRaises(BimBridgeError) as caught:
+            self.start(farm, element_ids=None)
+        self.assertEqual(caught.exception.code, "EXPORT_CANCELLED")
+
+    def test_stale_cancel_cannot_overwrite_resumed_session(self):
+        farm = self.farm(1, sdk=.01)
+        stale = self._close_with_pending_task(farm)
+        resumed = self.start(farm, element_ids=None).wait(10)
+        path = Path(self.directory.name) / "manifest.json"
+        before = path.read_bytes()
+        with patch.object(FakeTask, "cancel", side_effect=AssertionError("stale remote cancel")):
+            with self.assertRaises(BimBridgeError) as caught:
+                stale.cancel()
+        self.assertEqual(caught.exception.code, "EXPORT_CONFLICT")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertTrue(resumed.manifest["Complete"])
+
+    def test_repeated_cancel_retries_only_unacknowledged_tasks(self):
+        farm = self.farm(1, sdk=.01)
+        export = self._close_with_pending_task(farm)
+        task_id = export.manifest["Shards"][0]["TaskId"]
+        cancel = FakeTask.cancel
+        calls = []
+
+        def uncertain(task):
+            calls.append(task.id)
+            if len(calls) == 1:
+                raise BimBridgeError("TRANSPORT_ERROR", "ambiguous cancel", retryable=True)
+            return cancel(task)
+
+        with patch.object(FakeTask, "cancel", uncertain):
+            self.assertEqual(export.cancel(), [task_id])
+            self.assertEqual(export.manifest["Status"], "CANCELLED")
+            self.assertEqual(export.cancel(), [])
+            self.assertEqual(export.cancel(), [])
+        self.assertEqual(calls, [task_id, task_id])
+
+    def test_cancel_only_recovery_requires_matching_terminal_manager_response(self):
+        farm = self.farm(1, sdk=.01)
+        export = self._close_with_pending_task(farm)
+        task_id = export.manifest["Shards"][0]["TaskId"]
+        with patch.object(FakeTask, "cancel", side_effect=[
+                None,
+                {"TaskId": task_id, "State": "CANCEL_REQUESTED", "CancellationRequested": True},
+                {"TaskId": MODEL, "State": "CANCELLED"},
+                BimBridgeError("TASK_NOT_FOUND", "unknown"),
+                {"TaskId": task_id, "State": "CANCELLED"}]):
+            self.assertEqual(export.cancel(), [task_id])
+            self.assertFalse(export.manifest["Shards"][0]["CancelAcknowledged"])
+            # A legacy v1 crash can have CANCELLED without pending lists.
+            path = Path(self.directory.name) / "manifest.json"
+            legacy = json.loads(path.read_text(encoding="utf-8"))
+            legacy.pop("PendingCancellations")
+            legacy.pop("PendingCancellationRequests")
+            legacy["Shards"][0].pop("CancelAcknowledged")
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            recovered = self.start(farm, element_ids=None)
+            self.assertIsNone(recovered._thread)
+            self.assertEqual(recovered.manifest["PendingCancellations"], [task_id])
+            for code in ("CANCEL_PENDING", "INVALID_RESPONSE", "TASK_NOT_FOUND"):
+                self.assertEqual(recovered.cancel(), [task_id])
+                self.assertEqual(recovered.manifest["Shards"][0]["CancelError"]["Code"], code)
+            self.assertEqual(recovered.cancel(), [])
+            self.assertTrue(recovered.manifest["Shards"][0]["CancelAcknowledged"])
+
+    @unittest.skipUnless(os.environ.get('BIM_BRIDGE_TEST_HARNESS'), 'Requires the full suite and control revision')
+    def test_stale_cancel_is_fenced_after_older_client_finishes(self):
+        import subprocess
+        from types import ModuleType
+
+        farm = self.farm(1, sdk=.01)
+        old_handle = self._close_with_pending_task(farm)
+        source = subprocess.check_output(["git", "show", "216d982e0ad325ec185ebca1a7ef8f5bd578049b:src/bim_bridge/parallel.py"],
+                                         cwd=Path(__file__).resolve().parents[1])
+        older_client = ModuleType("bim_bridge._parallel_control_test")
+        older_client.__package__ = 'bim_bridge'
+        exec(compile(source, "control-parallel.py", "exec"), older_client.__dict__)
+        directory = Path(self.directory.name)
+        marker = directory / ".session-owner.json"
+        generation = marker.read_bytes()
+        with older_client.ParallelExport(farm.client(), MODEL, directory, shard_size=1,
+                                         poll_interval=.003) as resumed:
+            self.assertTrue(resumed.wait(10).manifest["Complete"])
+        self.assertEqual(marker.read_bytes(), generation)
+        manifest = directory / "manifest.json"
+        before = manifest.read_bytes()
+        with patch.object(FakeTask, "cancel") as cancel:
+            with self.assertRaises(BimBridgeError) as caught:
+                old_handle.cancel()
+        self.assertEqual(caught.exception.code, "EXPORT_CONFLICT")
+        cancel.assert_not_called()
+        self.assertEqual(manifest.read_bytes(), before)
+
+    def test_missing_corrupt_and_mismatched_owner_marker_fail_closed(self):
+        farm = self.farm(1, sdk=.01)
+        export = self._close_with_pending_task(farm)
+        directory = Path(self.directory.name)
+        marker = directory / ".session-owner.json"
+        manifest = directory / "manifest.json"
+        before = manifest.read_bytes()
+        for value in (None, "{", '"wrong-owner"'):
+            with self.subTest(value=value), patch.object(FakeTask, "cancel") as cancel:
+                if value is None:
+                    marker.unlink()
+                else:
+                    marker.write_text(value, encoding="utf-8")
+                with self.assertRaises(BimBridgeError) as caught:
+                    export.cancel()
+                self.assertEqual(caught.exception.code, "EXPORT_CONFLICT")
+                cancel.assert_not_called()
+                self.assertTrue(export._storage.owner.stream.closed)
+                self.assertEqual(manifest.read_bytes(), before)
+        self.assertTrue(self.start(farm, element_ids=None).wait(10).manifest["Complete"])
+
+    def test_failed_manifest_publication_after_claim_fences_old_owner(self):
+        from bim_bridge._parallel_storage import ParallelExportStorage
+
+        farm = self.farm(1, sdk=.01)
+        export = self._close_with_pending_task(farm)
+        directory = Path(self.directory.name)
+        marker = directory / ".session-owner.json"
+        manifest = directory / "manifest.json"
+        generation, before = marker.read_bytes(), manifest.read_bytes()
+        with patch.object(ParallelExportStorage, "save_manifest", side_effect=OSError("before replace")):
+            with self.assertRaises(OSError):
+                self.start(farm, element_ids=None)
+        self.assertNotEqual(marker.read_bytes(), generation)
+        self.assertEqual(manifest.read_bytes(), before)
+        with patch.object(FakeTask, "cancel") as cancel:
+            with self.assertRaises(BimBridgeError) as caught:
+                export.cancel()
+        self.assertEqual(caught.exception.code, "EXPORT_CONFLICT")
+        cancel.assert_not_called()
+        self.assertTrue(self.start(farm, element_ids=None).wait(10).manifest["Complete"])
+
     def test_two_workers_out_of_order_and_parallel_downloads(self):
         farm=self.farm(2,sdk=.015,upload=.005,download=.01,slow_first=True)
         export=self.start(farm,count=12,task_prefetch=4)
@@ -299,8 +518,8 @@ class ParallelTests(unittest.TestCase):
         client._parallel_fork=fork
         export=ParallelExport(client,MODEL,self.directory.name,element_ids=elements(12),shard_size=1,poll_interval=.003)
         self.exports.append(export);export.wait(10)
-        self.assertGreater(len(export._download_clients),0)
-        self.assertLessEqual(len(export._download_clients),2)
+        self.assertGreater(len(export._operations._download_clients),0)
+        self.assertLessEqual(len(export._operations._download_clients),2)
         self.assertLessEqual(len(created),2+export._submit_workers+export._monitor_workers)
         self.assertEqual(len(closed),len(created))
 
@@ -407,6 +626,467 @@ class ParallelTests(unittest.TestCase):
             self.assertFalse(failures)
             self.assertTrue(export.manifest['Complete'])
         finally:stopped.set();observer.join(3)
+
+    def test_unacknowledged_yield_and_local_consumption_have_distinct_states(self):
+        export = self.start(self.farm(1), count=2).wait(10)
+        first = export.artifacts(completion_order=False)
+        second = export.artifacts(completion_order=False)
+        artifact = next(first)
+        self.assertEqual(next(second).task_id, artifact.task_id)
+        first.close()
+        self.assertEqual(export.manifest['Shards'][0]['State'], 'READY')
+        next(second)
+        second.close()
+        self.assertEqual(export.manifest['Shards'][0]['State'], 'CONSUMED')
+        persisted = json.loads((Path(self.directory.name) / 'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual([shard['State'] for shard in persisted['Shards']], ['READY', 'READY'])
+        snapshot = export.manifest
+        snapshot['Shards'][0]['Metadata'].clear()
+        self.assertTrue(export.manifest['Shards'][0]['Metadata'])
+        with patch.object(type(export._session), 'snapshot', side_effect=AssertionError('unexpected full snapshot')):
+            self.assertIs(export.wait(), export)
+            result = export.summary
+            self.assertEqual(result['States']['CONSUMED'], 1)
+            self.assertEqual(result['States']['READY'], 1)
+            result['States'].clear()
+            self.assertEqual(export.summary['States']['CONSUMED'], 1)
+
+    def test_active_consumption_is_written_by_coordinator_once(self):
+        from bim_bridge._parallel_storage import ParallelExportStorage
+        save = ParallelExportStorage.save_manifest
+        monitor = FakeTask.status
+        blocked = threading.Event()
+        writers = []
+        def capture(storage, manifest):
+            if manifest['Shards'][0]['State'] == 'CONSUMED':
+                writers.append(threading.current_thread().name)
+            return save(storage, manifest)
+        def pause(task):
+            if task.client.farm.jobs[task.id]['index'] == 1:
+                blocked.wait(5)
+            return monitor(task)
+
+        with patch.object(ParallelExportStorage, 'save_manifest', capture), patch.object(FakeTask, 'status', pause):
+            export = self.start(self.farm(2), count=2)
+            streams = [export.artifacts(completion_order=False) for _ in range(2)]
+            try:
+                for stream in streams:
+                    next(stream)
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(2) as readers:
+                    advances = [readers.submit(next, stream) for stream in streams]
+                    try:
+                        with export._changed:
+                            self.assertTrue(export._changed.wait_for(lambda: bool(writers), timeout=5))
+                        self.assertEqual(writers, ['psimpy-export-scheduler'])
+                    finally:
+                        blocked.set()
+                    for advance in advances:
+                        advance.result(5)
+                export.wait(10)
+                self.assertTrue(all(writer == 'psimpy-export-scheduler' for writer in writers))
+            finally:
+                blocked.set()
+                for stream in streams:
+                    stream.close()
+
+
+
+    def test_stale_results_cannot_change_new_attempt_or_published_file(self):
+        from concurrent.futures import Future
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from bim_bridge._parallel_session import AttemptIdentity
+
+        # Exercise the actual collectors with completed worker futures without
+        # letting the scheduler race the deliberately invalid worker message.
+        export = self.start(self.farm(1), count=1).wait(10)
+        session = export._session
+        session.enter_finalizer()
+        try:
+            shard = session.live_manifest()['Shards'][0]
+            path = Path(self.directory.name) / shard['Destination']
+            published = path.read_bytes()
+            identity = AttemptIdentity.capture(export._run_id, shard)
+            for collector, state, stale, result in (
+                (export._collect_submits, 'SUBMITTED', replace(identity, request_id='old'), SimpleNamespace(id='old-task')),
+                (lambda futures: export._collect_monitors(futures, {}), 'RUNNING',
+                 replace(identity, run_id='previous run'), ({'State': 'FAILED'}, None)),
+                (export._collect_downloads, 'DOWNLOADING', replace(identity, number=identity.number-1),
+                 {'DownloadedBytes': 999}),
+            ):
+                with self.subTest(state=state):
+                    shard['State'] = state
+                    future = Future()
+                    future.rpc_wall = [0.0]
+                    future.set_result(result)
+                    pending = {future: stale}
+                    before = export.manifest
+                    collector(pending)
+                    self.assertEqual(pending, {})
+                    collector(pending)  # a repeated wake has no result to apply
+                    self.assertEqual(export.manifest, before)
+                    self.assertEqual(path.read_bytes(), published)
+        finally:
+            session.leave_finalizer()
+
+    def test_cancelled_or_failed_worker_result_is_applied_at_most_once(self):
+        from concurrent.futures import Future
+        from bim_bridge._parallel_session import AttemptIdentity
+
+        export = self.start(self.farm(1), count=1).wait(10)
+        session = export._session
+        session.enter_finalizer()
+        try:
+            shard = session.live_manifest()['Shards'][0]
+            for cancel in (False, True):
+                with self.subTest(cancel=cancel):
+                    shard['State'] = 'SUBMITTED'
+                    future = Future()
+                    future.rpc_wall = [0.0]
+                    if cancel:
+                        self.assertTrue(future.cancel())
+                    else:
+                        future.set_exception(RuntimeError('worker failure'))
+                    pending = {future: AttemptIdentity.capture(export._run_id, shard)}
+                    with patch.object(export, '_handle_error', wraps=export._handle_error) as handle, \
+                         patch.object(export, '_save'):
+                        export._collect_submits(pending)
+                        export._collect_submits(pending)
+                        handle.assert_called_once()
+                    self.assertEqual(shard['State'], 'FAILED')
+                    if not cancel:
+                        self.assertEqual(shard['Error']['Message'], 'worker failure')
+        finally:
+            session.leave_finalizer()
+
+
+
+    def test_failed_terminal_manifest_write_releases_lease_for_resume(self):
+        from bim_bridge._parallel_storage import ParallelExportStorage
+
+        farm = self.farm(1)
+        save = ParallelExportStorage.save_manifest
+        failure = OSError('terminal manifest write failed')
+
+        def fail_terminal(storage, manifest):
+            if manifest['Status'] == 'COMPLETED':
+                raise failure
+            return save(storage, manifest)
+
+        with patch.object(ParallelExportStorage, 'save_manifest', fail_terminal):
+            export = self.start(farm, count=1)
+            with self.assertRaises(OSError) as raised:
+                export.wait(10)
+            self.assertIs(raised.exception, failure)
+            export.close()
+        self.assertFalse(export.manifest['Complete'])
+        previous_task = export.manifest['Shards'][0]['TaskId']
+        resumed = self.start(farm, count=1).wait(10)
+        self.assertEqual(resumed.manifest['Shards'][0]['TaskId'], previous_task)
+        self.assertEqual(len(farm.jobs), 1)
+
+    def test_active_reader_ack_can_race_close_and_cancel(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        monitor = FakeTask.status
+        release = threading.Event()
+        blocked = threading.Event()
+
+        def pause(task):
+            if task.client.farm.jobs[task.id]['index'] == 1:
+                blocked.set()
+                release.wait(5)
+            return monitor(task)
+
+        with patch.object(FakeTask, 'status', pause):
+            export = self.start(self.farm(2), count=2)
+            stream = export.artifacts(completion_order=False)
+            next(stream)
+            self.assertTrue(blocked.wait(5))
+            with ThreadPoolExecutor(3) as callers:
+                acknowledgment = callers.submit(next, stream, None)
+                close = callers.submit(export.close)
+                cancel = callers.submit(export.cancel)
+                try:
+                    self.assertTrue(export._cancel.wait(5))
+                finally:
+                    release.set()
+                close.result(5)
+                self.assertEqual(cancel.result(5), [])
+                with self.assertRaises(BimBridgeError) as raised:
+                    acknowledgment.result(5)
+                self.assertEqual(raised.exception.code, 'INCOMPLETE_EXPORT')
+            self.assertEqual(export.manifest['Status'], 'CANCELLED')
+            self.assertEqual(export.manifest['Shards'][0]['State'], 'CONSUMED')
+
+
+
+    def test_rpc_ingress_preserves_bounded_failure_history_and_snapshot_isolation(self):
+        from bim_bridge._parallel_session import ParallelSession
+
+        session = ParallelSession()
+        session.initialize({'Shards': []})
+        for sequence in range(180):
+            session.record_rpc({'Sequence': sequence, 'Success': False})
+        for sequence in range(180, 2600):
+            session.record_rpc({'Sequence': sequence, 'Success': True})
+        expected = list(range(52, 180)) + list(range(552, 2600))
+        snapshot = session.snapshot()
+        self.assertEqual([event['Sequence'] for event in snapshot['RpcEvents']], expected)
+        snapshot['RpcEvents'][0]['Sequence'] = -1
+        self.assertEqual([event['Sequence'] for event in session.checkpoint_events(final=True)], expected)
+
+
+
+    def test_concurrent_cancellations_share_one_finalizer(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        farm = self.farm(1, sdk=1)
+        export = self.start(farm, count=1)
+        with export._changed:
+            self.assertTrue(export._changed.wait_for(
+                lambda: bool(export.manifest['Shards'][0].get('TaskId')), timeout=5))
+        export.close()
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        original = FakeTask.cancel
+
+        def cancel(task):
+            calls.append(task.id)
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError('test did not release cancellation RPC')
+            return original(task)
+
+        with patch.object(FakeTask, 'cancel', cancel), ThreadPoolExecutor(2) as callers:
+            first = callers.submit(export.cancel)
+            try:
+                self.assertTrue(started.wait(5))
+                second = callers.submit(export.cancel)
+                self.assertEqual(export.manifest['PendingCancellations'], calls)
+            finally:
+                release.set()
+            self.assertEqual(first.result(5), [])
+            self.assertEqual(second.result(5), [])
+        self.assertEqual(len(calls), 1)
+
+
+
+    def test_ack_write_failure_stops_reader_and_preserves_ready(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from bim_bridge._parallel_storage import ParallelExportStorage
+
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), tempfile.TemporaryDirectory() as directory:
+                farm = self.farm(2)
+                save = ParallelExportStorage.save_manifest
+                original = FakeTask.status
+                unpause = threading.Event()
+                rejected = threading.Event()
+                failure = OSError('cannot save CONSUMED')
+
+                def pause(task):
+                    if task.client.farm.jobs[task.id]['index'] == 2:
+                        unpause.wait(5)
+                    return original(task)
+
+                def fail(storage, manifest):
+                    if (persistent or not rejected.is_set()) and any(s['State'] == 'CONSUMED' for s in manifest['Shards']):
+                        rejected.set()
+                        raise failure
+                    return save(storage, manifest)
+
+                with patch.object(ParallelExportStorage, 'save_manifest', fail), patch.object(FakeTask, 'status', pause):
+                    with ParallelExport(farm.client(), MODEL, directory, element_ids=elements(3), shard_size=1,
+                                        model_version_utc=V1, task_prefetch=3, poll_interval=.003) as export:
+                        try:
+                            with export._changed:
+                                self.assertTrue(export._changed.wait_for(
+                                    lambda: export.manifest['CompletedShards'] == 2, timeout=5))
+                            stream = export.artifacts()
+                            first = next(stream)
+                            with ThreadPoolExecutor(1) as reader:
+                                advance = reader.submit(next, stream)
+                                try:
+                                    with self.assertRaises(OSError) as raised:
+                                        advance.result(5)
+                                    self.assertIs(raised.exception, failure)
+                                finally:
+                                    unpause.set()
+                            with self.assertRaises(OSError) as stopped:
+                                export.wait(5)
+                            self.assertIs(stopped.exception, failure)
+                            manifest = json.loads((Path(directory) / 'manifest.json').read_text(encoding='utf-8'))
+                            self.assertEqual(next(s['State'] for s in manifest['Shards'] if s['TaskId'] == first.task_id), 'READY')
+                        finally:
+                            unpause.set()
+
+    def test_ack_waiters_share_failed_checkpoint(self):
+        from concurrent.futures import Future, ThreadPoolExecutor
+        from bim_bridge._parallel_session import ParallelSession
+
+        session = ParallelSession()
+        session.initialize({'Shards': [{'State': 'READY'}]})
+        both = threading.Barrier(3)
+        failure = OSError('shared ACK failed')
+
+        class SharedAck(Future):
+            def result(self, timeout=None):
+                both.wait(5)
+                return super().result(timeout)
+
+        def fail():
+            raise failure
+
+        with patch('bim_bridge._parallel_session.Future', SharedAck), ThreadPoolExecutor(2) as readers:
+            results = [readers.submit(session.acknowledge_consumed, 0) for _ in range(2)]
+            both.wait(5)
+            with self.assertRaises(OSError) as raised:
+                session.persist_consumption(fail)
+            self.assertIs(raised.exception, failure)
+            for result in results:
+                self.assertIs(result.exception(5), failure)
+        session.close_consumption()
+        session.acknowledge_consumed(0)
+        self.assertEqual(session.snapshot()['Shards'][0]['State'], 'CONSUMED')
+        self.assertEqual(session.live_manifest()['Shards'][0]['State'], 'READY')
+
+    def test_checkpoint_write_errors_escape_rpc_retry_and_resume(self):
+        from bim_bridge._parallel_storage import ParallelExportStorage
+
+        for state, submit_count, downloads in (('SUBMITTED', 0, 0), ('QUEUED', 1, 0),
+                ('COMPLETED_REMOTE', 1, 0), ('DOWNLOADING', 1, 0), ('READY', 1, 1)):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                farm = self.farm(1)
+                save = ParallelExportStorage.save_manifest
+                failure = OSError(state)
+                failed = []
+
+                def fail(storage, manifest):
+                    if not failed and manifest['Shards'][0]['State'] == state:
+                        failed.append(True)
+                        raise failure
+                    return save(storage, manifest)
+
+                args = dict(shard_size=1, model_version_utc=V1, poll_interval=.003)
+                with patch.object(ParallelExportStorage, 'save_manifest', fail):
+                    with ParallelExport(farm.client(), MODEL, directory, element_ids=elements(1), **args) as first:
+                        with self.assertRaises(OSError) as raised:
+                            first.wait(5)
+                        self.assertIs(raised.exception, failure)
+                        shard = first.manifest['Shards'][0]
+                        self.assertNotEqual(shard['State'], 'FAILED')
+                        self.assertEqual(shard['RetryCount'], 0)
+                        self.assertEqual(farm.submit_calls, submit_count)
+                        self.assertEqual(sum(farm.downloads.values()), downloads)
+                with ParallelExport(farm.client(), MODEL, directory, **args) as resumed:
+                    resumed.wait(5)
+                    self.assertEqual(len(farm.jobs), 1)
+                    self.assertEqual(sum(farm.downloads.values()), 1)
+                    self.assertEqual(resumed.manifest['Shards'][0]['ClientRequestId'], shard['ClientRequestId'])
+
+    def test_cancel_checkpoints_reconciled_task_before_delete(self):
+        from bim_bridge._parallel_storage import ParallelExportStorage
+
+        farm = self.farm(1, sdk=3)
+        farm.lost_all_submits = True
+        accepted = threading.Event()
+        submit = Client.submit
+        save = ParallelExportStorage.save_manifest
+        cancel = FakeTask.cancel
+        failure = OSError('cannot save reconciled task')
+        deletes = []
+
+        def signal(client, *args, **kwargs):
+            try:
+                return submit(client, *args, **kwargs)
+            finally:
+                accepted.set()
+
+        def fail(storage, manifest):
+            if manifest['Status'] == 'CANCELLED' and manifest['Shards'][0].get('TaskId'):
+                raise failure
+            return save(storage, manifest)
+
+        def inspect(task):
+            manifest = json.loads((Path(self.directory.name) / 'manifest.json').read_text(encoding='utf-8'))
+            deletes.append(task.id)
+            self.assertEqual(manifest['Shards'][0]['TaskId'], task.id)
+            self.assertEqual(manifest['Shards'][0]['ClientRequestId'], request)
+            self.assertIn(task.id, manifest['PendingCancellations'])
+            return cancel(task)
+
+        with patch.object(Client, 'submit', signal):
+            export = self.start(farm, count=1, poll_interval=.1)
+            self.assertTrue(accepted.wait(5))
+            export.close()
+        request = export.manifest['Shards'][0]['ClientRequestId']
+        farm.lost_all_submits = False
+        with patch.object(FakeTask, 'cancel', inspect):
+            with patch.object(ParallelExportStorage, 'save_manifest', fail):
+                with self.assertRaises(OSError) as raised:
+                    export.cancel()
+                self.assertIs(raised.exception, failure)
+                self.assertEqual(deletes, [])
+            with self.start(farm, count=1) as resumed:
+                self.assertEqual(resumed.cancel(), [])
+        self.assertEqual(deletes, [farm.requests[request]])
+
+    def test_rpc_totals_survive_history_overflow(self):
+        from bim_bridge._parallel_session import ParallelSession
+
+        record = ParallelSession.record_rpc
+        def saturate(session, event):
+            record(session, event)
+            if event['Operation'] in {'SubmitTask', 'GetTaskStatus', 'GetResultMetadata'}:
+                for index in range(2200):
+                    record(session, dict(event, Operation='GetResultChunk', Success=index % 2 == 0))
+
+        with patch.object(ParallelSession, 'record_rpc', saturate):
+            export = self.start(self.farm(1), count=1).wait(10)
+        manifest = export.manifest
+        shard = manifest['Shards'][0]
+        self.assertGreater(shard['SubmitWallMs'], 0)
+        self.assertGreater(shard['MonitoringRpcWallMs'], 0)
+        self.assertLessEqual(len(manifest['RpcEvents']), 2048 + 128)
+        self.assertFalse(any(row['Operation'] in {'SubmitTask', 'GetTaskStatus', 'GetResultMetadata'}
+                             for row in manifest['RpcEvents']))
+
+
+
+    def test_shutdown_error_still_closes_other_pools_and_clients(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from bim_bridge._parallel_operations import ParallelExportOperations
+
+        shutdown = ThreadPoolExecutor.shutdown
+        close = ParallelExportOperations.close
+        seen = []
+        failure = RuntimeError('injected submit shutdown error')
+
+        def observe(pool, *args, **kwargs):
+            name = pool._thread_name_prefix
+            if name == 'psimpy-submit' and name not in seen:
+                seen.append(name)
+                raise failure
+            seen.append(name)
+            return shutdown(pool, *args, **kwargs)
+
+        def observe_close(operations):
+            seen.append('clients')
+            return close(operations)
+
+        with patch.object(ThreadPoolExecutor, 'shutdown', observe), patch.object(
+                ParallelExportOperations, 'close', observe_close):
+            export = self.start(self.farm(1), count=1)
+            with self.assertRaises(RuntimeError) as stopped:
+                export.wait(5)
+            self.assertIs(stopped.exception, failure)
+        self.assertEqual(seen, ['psimpy-download', 'psimpy-submit', 'psimpy-submit', 'psimpy-monitor', 'clients'])
+        self.assertTrue(export._storage.owner.stream.closed)
+
+
 
     def test_mounted_filesystem_without_advisory_locks_uses_real_host_local_owner_lock(self):
         from bim_bridge.parallel import _SessionLock

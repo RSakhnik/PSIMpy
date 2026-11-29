@@ -8,9 +8,10 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from datetime import datetime, timezone
 from time import perf_counter_ns
 
+from ._rpc_telemetry import RpcObservation
+from ._transport_identity import checkpoint_identity
 from ._download import _hash, _state
 from ._files import publish
 from .errors import BimBridgeError
@@ -31,7 +32,7 @@ def download_chunks(transport, task_id, destination, metadata, *, overwrite=Fals
     destination.parent.mkdir(parents=True,exist_ok=True)
     partial = destination.with_name(destination.name+'.inprogress')
     state_path = destination.with_name(destination.name+'.download.json')
-    identity = {'Source':hashlib.sha256((transport.base_url+'\0'+transport._token).encode()).hexdigest(),
+    identity = {'Source':checkpoint_identity(transport),
                 'TaskId':task_id,'TotalLength':length,'TotalChunks':chunks,'ChunkSizeBytes':size,
                 'Sha256':sha.lower(),'ContentEncoding':metadata.get('ContentEncoding'),'Decompress':decompress}
     count = 0
@@ -68,34 +69,24 @@ def download_chunks(transport, task_id, destination, metadata, *, overwrite=Fals
     transfer_started = perf_counter_ns() if telemetry is not None else None
     serve_ms = 0.0
     serve_known = True
+    def emit_chunk(event):
+        sink = telemetry.get('RpcEventSink')
+        if sink:
+            sink(event)
+    observer = emit_chunk if telemetry is not None else None
     try:
         with partial.open('r+b') as stream:
             stream.seek(count)
             for index in range((count+size-1)//size,chunks):
                 if telemetry is not None: telemetry['ChunkCalls'] += 1
-                rpc_started = perf_counter_ns()
-                start_time = datetime.now(timezone.utc).isoformat()
-                attempts = []
-                transport.telemetry = attempts.append
-                rpc_error = None
                 try:
-                    response=transport.rpc('ReadResultChunk',TaskId=task_id,ChunkIndex=index)
-                except BaseException as error:
+                    with RpcObservation('ReadResultChunk', observer, TaskId=task_id,
+                                        ChunkIndex=index) as observation:
+                        observation.bind(transport)
+                        response = transport.rpc('ReadResultChunk', TaskId=task_id, ChunkIndex=index)
+                except BaseException:
                     serve_known = False
-                    rpc_error = error
                     raise
-                finally:
-                    transport.telemetry = None
-                    sink = telemetry.get('RpcEventSink') if telemetry is not None else None
-                    if sink:
-                        sink(dict(Operation='ReadResultChunk', TaskId=task_id, ChunkIndex=index,
-                                  StartTime=start_time, EndTime=datetime.now(timezone.utc).isoformat(),
-                                  WallMs=(perf_counter_ns()-rpc_started)/1e6,
-                                  AttemptCount=len(attempts) or 1, RetryCount=max(0,len(attempts)-1),
-                                  RetryWaitMs=sum(a.get('RetryWaitMs',0) for a in attempts),
-                                  Success=rpc_error is None,
-                                  ErrorCode=getattr(rpc_error,'code',type(rpc_error).__name__) if rpc_error else None,
-                                  TransportType=type(transport).__name__, Attempts=attempts))
                 if telemetry is not None:
                     value=response.get('ManagerServeWallMs')
                     if type(value) in (int,float) and math.isfinite(value) and value>=0:

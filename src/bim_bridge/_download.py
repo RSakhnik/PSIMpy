@@ -13,6 +13,7 @@ import re
 import tempfile
 import time
 
+from ._transport_identity import checkpoint_identity
 from .errors import BimBridgeError
 from ._files import publish
 
@@ -24,7 +25,14 @@ def _state(path, value):
             json.dump(value, stream, sort_keys=True)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        for attempt in range(6):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if os.name != 'nt' or attempt == 5:
+                    raise
+                time.sleep(.02 * (attempt + 1))
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -53,7 +61,7 @@ def download_resumable(http, path, destination, metadata, *, overwrite, decompre
     partial = destination.with_name(destination.name + '.inprogress')
     state_path = destination.with_name(destination.name + '.download.json')
     etag = metadata.get('ETag') or '"sha256-' + sha + '"'
-    identity = {'Source': hashlib.sha256((http.base_url + path + '\0' + http._token).encode()).hexdigest(),
+    identity = {'Source': checkpoint_identity(http, path),
                 'TotalLength': length, 'Sha256': sha, 'ETag': etag,
                 'ContentEncoding': metadata.get('ContentEncoding'), 'Decompress': decompress}
     count = 0

@@ -142,3 +142,351 @@ client.close()
                     try:host.stdin.write('stop\n');host.stdin.flush();host.wait(10)
                     except (OSError,subprocess.TimeoutExpired):host.kill();host.wait(5)
                 host.stdin.close();host.stdout.close();host.stderr.close()
+    def test_control_revision_crash_windows_resume_without_new_identity(self):
+        import io
+        import zipfile
+
+        root = Path(__file__).resolve().parents[1]
+        baseline = "216d982e0ad325ec185ebca1a7ef8f5bd578049b"
+        sources = subprocess.check_output(
+            ["git", "archive", "--format=zip", baseline, "src/bim_bridge"], cwd=root)
+        with tempfile.TemporaryDirectory() as directory:
+            root_dir = Path(directory)
+            old = root_dir / "control"
+            with zipfile.ZipFile(io.BytesIO(sources)) as archive:
+                archive.extractall(old)
+            for window in ("before-submit", "lost-ack", "published"):
+                with self.subTest(window=window):
+                    self._resume_control_crash(root_dir / window, old, window)
+
+    def _resume_control_crash(self, directory, old, window):
+        directory.mkdir()
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        url = f"http://127.0.0.1:{port}/bim-bridge/"
+        destination = directory / "export"
+        env = dict(os.environ, BIM_BRIDGE_HARNESS_ROOT=str(directory),
+                   PARALLEL_TEST_URL=url, PARALLEL_TEST_DESTINATION=str(destination),
+                   PARALLEL_TEST_WINDOW=window)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        host = subprocess.Popen(
+            ["dotnet", os.environ["BIM_BRIDGE_TEST_HARNESS"], "--parallel", url, "1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env, creationflags=flags)
+        first = None
+        client = BimBridge(url, token="parallel-test-only-token", retries=0, poll_interval=.005)
+        try:
+            self.assertTrue(self.line(host)["Ready"])
+            old_env = dict(env, PYTHONPATH=os.pathsep.join(
+                (str(old / "src"), os.environ.get("PYTHONPATH", ""))))
+            first = subprocess.Popen([sys.executable, "-u", "-c", """
+import json, os, time
+from pathlib import Path
+
+from bim_bridge import BimBridge, ParallelExport
+from parallel_support import elements
+from spatial_support import MODEL, V1
+
+assert str(Path(ParallelExport.__init__.__code__.co_filename)).find("control") >= 0
+window = os.environ["PARALLEL_TEST_WINDOW"]
+def stop(task_id=None):
+    print(json.dumps({"At": window, "TaskId": task_id}), flush=True)
+    while True:
+        time.sleep(1)
+
+submit = ParallelExport._submit_rpc
+def paused_submit(self, shard, client, payload):
+    if window == "before-submit":
+        stop()
+    task = submit(self, shard, client, payload)
+    if window == "lost-ack":
+        stop(task.id)
+    return task
+
+validate = ParallelExport._validate
+def paused_validate(self, path, metadata):
+    result = validate(self, path, metadata)
+    if window == "published":
+        stop(metadata["TaskId"])
+    return result
+
+ParallelExport._submit_rpc = paused_submit
+ParallelExport._validate = paused_validate
+client = BimBridge(os.environ["PARALLEL_TEST_URL"], token="parallel-test-only-token",
+                   retries=0, poll_interval=.005)
+export = ParallelExport(client, MODEL, os.environ["PARALLEL_TEST_DESTINATION"],
+                        element_ids=elements(1), model_version_utc=V1, shard_size=1)
+export.wait(30)
+"""], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=old_env,
+                creationflags=flags)
+            event = self.line(first)
+            self.assertEqual(event["At"], window)
+            first.kill()
+            first.wait(5)
+            manifest_path = destination / "manifest.json"
+            before = json.loads(manifest_path.read_text(encoding="utf-8"))
+            shard = before["Shards"][0]
+            published = window == "published"
+            self.assertEqual(shard["State"], "DOWNLOADING" if published else "SUBMITTED")
+            self.assertEqual(shard["TaskId"], event["TaskId"] if published else None)
+            artifact = destination / shard["Destination"]
+            modified = artifact.stat().st_mtime_ns if published else None
+
+            with client.export_spatial_parallel(MODEL, destination, shard_size=1) as export:
+                export.wait(30)
+                after = export.manifest
+            recovered = after["Shards"][0]
+            self.assertEqual(after["ExportSessionId"], before["ExportSessionId"])
+            self.assertEqual(after["ModelVersionUtc"], V1)
+            self.assertEqual(recovered["ClientRequestId"], shard["ClientRequestId"])
+            if event["TaskId"]:
+                self.assertEqual(recovered["TaskId"], event["TaskId"])
+            if published:
+                self.assertEqual(artifact.stat().st_mtime_ns, modified)
+            self.assertTrue(after["Complete"])
+            self.assertEqual(client.statistics()["AssignmentsTotal"], 1)
+        finally:
+            client.close()
+            if first is not None:
+                if first.poll() is None:
+                    first.kill()
+                    first.wait(5)
+                first.stdout.close()
+                first.stderr.close()
+            if host.poll() is None:
+                try:
+                    host.stdin.write("stop\n")
+                    host.stdin.flush()
+                    host.wait(10)
+                except (OSError, subprocess.TimeoutExpired):
+                    host.kill()
+                    host.wait(5)
+            host.stdin.close()
+            host.stdout.close()
+            host.stderr.close()
+
+    def test_cancellation_recovers_across_processes_at_durable_boundaries(self):
+        from unittest.mock import patch
+        from bim_bridge import BimBridgeError
+        from bim_bridge.parallel import ParallelExportOperations
+        from time import monotonic, sleep
+
+        with tempfile.TemporaryDirectory() as directory:
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                port = listener.getsockname()[1]
+            url = f"http://127.0.0.1:{port}/bim-bridge/"
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            env = dict(os.environ, BIM_BRIDGE_HARNESS_ROOT=directory, TEST_CANCEL_URL=url)
+            host = subprocess.Popen(
+                ["dotnet", os.environ["BIM_BRIDGE_TEST_HARNESS"], "--parallel", url, "0"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env=env, text=True, creationflags=flags)
+            client = BimBridge(url, token="parallel-test-only-token", poll_interval=.005, retries=0)
+            try:
+                self.assertTrue(self.line(host)["Ready"])
+                for window in ("before-rpc", "after-effect", "lost-ack", "before-final-save", "unknown-submit", "reconcile-save", "marker-gap"):
+                    with self.subTest(window=window):
+                        destination = Path(directory) / window
+                        accepted = []
+                        submitted = threading.Event()
+                        release = threading.Event()
+                        submit = ParallelExportOperations.submit
+
+                        def hold_ack(operations, *args):
+                            task = submit(operations, *args)
+                            accepted.append(task.id)
+                            submitted.set()
+                            if not release.wait(10):
+                                raise TimeoutError("submit barrier")
+                            return task
+
+                        with patch("bim_bridge.parallel.eligible_workers", return_value=[{}]):
+                            if window in ("unknown-submit", "reconcile-save"):
+                                with patch.object(ParallelExportOperations, "submit", hold_ack):
+                                    with client.export_spatial_parallel(
+                                            MODEL, destination, element_ids=elements(1), model_version_utc=V1, shard_size=1) as export:
+                                        try:
+                                            self.assertTrue(submitted.wait(5))
+                                            export._stop.set()
+                                            export._wake.set()
+                                        finally:
+                                            release.set()
+                            else:
+                                with client.export_spatial_parallel(
+                                        MODEL, destination, element_ids=elements(1), model_version_utc=V1, shard_size=1) as export:
+                                    deadline = monotonic() + 5
+                                    while not export.manifest["Shards"][0]["TaskId"] and monotonic() < deadline:
+                                        sleep(.01)
+                        manifest = destination / "manifest.json"
+                        before = json.loads(manifest.read_text(encoding="utf-8"))
+                        shard = before["Shards"][0]
+                        task_id = accepted[0] if accepted else shard["TaskId"]
+                        self.assertTrue(task_id)
+                        self.assertEqual(client.task(task_id).status()["State"], "QUEUED")
+                        if window in ("unknown-submit", "reconcile-save"):
+                            self.assertIsNone(shard["TaskId"])
+                        process_env = dict(env, TEST_CANCEL_WINDOW=window, TEST_CANCEL_DIR=str(destination))
+                        if window == "marker-gap":
+                            owner = destination / ".session-owner.json"
+                            previous_marker = owner.read_bytes()
+                            previous_manifest = manifest.read_bytes()
+                            failed_owner = subprocess.run(
+                                [sys.executable, "-c", _CRASH_OWNER], env=process_env,
+                                capture_output=True, text=True, timeout=20, creationflags=flags)
+                            self.assertEqual(failed_owner.returncode, 42, failed_owner.stdout + failed_owner.stderr)
+                            self.assertNotEqual(owner.read_bytes(), previous_marker)
+                            self.assertEqual(manifest.read_bytes(), previous_manifest)
+                            with patch.object(ParallelExportOperations, "cancel") as forbidden:
+                                with self.assertRaises(BimBridgeError) as caught:
+                                    export.cancel()
+                                self.assertEqual(caught.exception.code, "EXPORT_CONFLICT")
+                                forbidden.assert_not_called()
+                            self.assertEqual(manifest.read_bytes(), previous_manifest)
+                            with client.export_spatial_parallel(MODEL, destination, shard_size=1) as fresh:
+                                self.assertEqual(fresh.cancel(), [])
+                            self.assertEqual(client.task(task_id).status()["State"], "CANCELLED")
+                            continue
+                        crash = subprocess.run(
+                            [sys.executable, "-c", _CRASH_CANCEL], env=process_env,
+                            capture_output=True, text=True, timeout=20, creationflags=flags)
+                        self.assertEqual(crash.returncode, 41, crash.stdout + crash.stderr)
+                        interrupted = json.loads(manifest.read_text(encoding="utf-8"))
+                        self.assertEqual(interrupted["Status"], "CANCELLED")
+                        remote = client.task(task_id).status()["State"]
+                        if window in ("before-rpc", "unknown-submit", "reconcile-save"):
+                            self.assertEqual(remote, "QUEUED")
+                        else:
+                            self.assertEqual(remote, "CANCELLED")
+                        if window in ("unknown-submit", "reconcile-save"):
+                            self.assertEqual(interrupted["PendingCancellationRequests"], [shard["ClientRequestId"]])
+                        else:
+                            self.assertEqual(interrupted["PendingCancellations"], [task_id])
+                        if window == "lost-ack":
+                            second_crash = subprocess.run(
+                                [sys.executable, "-c", _CRASH_CANCEL],
+                                env=dict(process_env, TEST_CANCEL_WINDOW="before-rpc"),
+                                capture_output=True, text=True, timeout=20, creationflags=flags)
+                            self.assertEqual(second_crash.returncode, 41, second_crash.stdout + second_crash.stderr)
+                            pending = json.loads(manifest.read_text(encoding="utf-8"))
+                            self.assertEqual(pending["PendingCancellations"], [task_id])
+                        recovered = subprocess.run(
+                            [sys.executable, "-c", _RECOVER_CANCEL], env=process_env,
+                            capture_output=True, text=True, timeout=20, creationflags=flags)
+                        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+                        after = json.loads(manifest.read_text(encoding="utf-8"))
+                        self.assertEqual(after["Shards"][0]["TaskId"], task_id)
+                        self.assertEqual(after["Shards"][0]["ClientRequestId"], shard["ClientRequestId"])
+                        self.assertEqual(after["ModelVersionUtc"], before["ModelVersionUtc"])
+                        self.assertTrue(after["Shards"][0]["CancelAcknowledged"])
+                        self.assertEqual(after["PendingCancellations"], [])
+                        self.assertEqual(after["PendingCancellationRequests"], [])
+                        self.assertEqual(client.task(task_id).status()["State"], "CANCELLED")
+                        result = client.task(task_id).cancel()
+                        self.assertEqual((result["TaskId"], result["State"]), (task_id, "CANCELLED"))
+                        with self.assertRaises(BimBridgeError) as caught:
+                            client.export_spatial_parallel(MODEL, destination, shard_size=1)
+                        self.assertEqual(caught.exception.code, "EXPORT_CANCELLED")
+            finally:
+                client.close()
+                if host.poll() is None:
+                    try:
+                        host.stdin.write("stop\n")
+                        host.stdin.flush()
+                        host.wait(10)
+                    except (OSError, subprocess.TimeoutExpired):
+                        host.kill()
+                        host.wait(5)
+                host.stdin.close()
+                host.stdout.close()
+                host.stderr.close()
+
+
+_CANCEL_SETUP = """
+import os
+from bim_bridge import BimBridge
+from bim_bridge._parallel_operations import ParallelExportOperations
+from bim_bridge._parallel_storage import ParallelExportStorage
+from spatial_support import MODEL
+client = BimBridge(os.environ["TEST_CANCEL_URL"], token="parallel-test-only-token",
+                   poll_interval=.005, retries=0)
+destination = os.environ["TEST_CANCEL_DIR"]
+"""
+
+_CRASH_CANCEL = _CANCEL_SETUP + """
+from bim_bridge import BimBridgeError, ParallelExport
+window = os.environ["TEST_CANCEL_WINDOW"]
+if window in ("unknown-submit", "reconcile-save"):
+    # This harness deliberately has no workers: keep the accepted task queued
+    # and prevent normal intake while opening the pre-cancellation checkpoint.
+    import bim_bridge.parallel as parallel
+    parallel.eligible_workers = lambda *args: [{}]
+    ParallelExport._schedule_submits = lambda *args: None
+failure = OSError("cannot save reconciled TaskId")
+cancel = ParallelExportOperations.cancel
+save = ParallelExportStorage.save_manifest
+
+def interrupt_rpc(self, task_id):
+    assert window != "reconcile-save", "DELETE crossed failed TaskId barrier"
+    if window == "before-rpc":
+        os._exit(41)
+    result = cancel(self, task_id)
+    if window == "after-effect":
+        os._exit(41)
+    if window == "lost-ack":
+        raise BimBridgeError("TRANSPORT_ERROR", "lost ACK", retryable=True)
+    return result
+
+def interrupt_save(self, manifest):
+    shard = manifest["Shards"][0]
+    if window == "reconcile-save" and manifest["Status"] == "CANCELLED" and shard.get("TaskId"):
+        raise failure
+    if window == "before-final-save" and shard.get("CancelAcknowledged"):
+        os._exit(41)
+    save(self, manifest)
+    if window == "lost-ack" and shard.get("CancelError"):
+        os._exit(41)
+    if window == "unknown-submit" and manifest.get("PendingCancellationRequests"):
+        os._exit(41)
+
+ParallelExportOperations.cancel = interrupt_rpc
+ParallelExportStorage.save_manifest = interrupt_save
+with client.export_spatial_parallel(MODEL, destination, shard_size=1) as export:
+    try:
+        export.cancel()
+    except OSError as error:
+        assert window == "reconcile-save" and error is failure
+        assert export._storage.owner.stream.closed
+        raise SystemExit(41)
+raise AssertionError("crash point was not reached")
+"""
+
+_RECOVER_CANCEL = _CANCEL_SETUP + """
+import json
+from pathlib import Path
+cancel = ParallelExportOperations.cancel
+
+def check_manifest(self, task_id):
+    document = json.loads((Path(destination) / "manifest.json").read_text(encoding="utf-8"))
+    assert document["Shards"][0]["TaskId"] == task_id
+    assert task_id in document["PendingCancellations"]
+    return cancel(self, task_id)
+
+ParallelExportOperations.cancel = check_manifest
+with client.export_spatial_parallel(MODEL, destination, shard_size=1) as export:
+    assert export.manifest["Status"] == "CANCELLED"
+    assert export._thread is None
+    assert export.cancel() == []
+    assert export.cancel() == []
+"""
+
+
+_CRASH_OWNER = _CANCEL_SETUP + """
+def interrupt_save(self, manifest):
+    os._exit(42)
+
+ParallelExportStorage.save_manifest = interrupt_save
+client.export_spatial_parallel(MODEL, destination, shard_size=1)
+raise AssertionError("claim crash point was not reached")
+"""

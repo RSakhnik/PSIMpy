@@ -9,6 +9,7 @@ import sqlite3
 import struct
 import tempfile
 
+from ._files import _file_sha256
 from .errors import BimBridgeError, IncompleteResult
 from .types import guid, utc
 
@@ -98,10 +99,8 @@ class SpatialArtifact:
     def _validate(self, *, strict=True):
         """Validate structure, block hashes, mesh references and summary on disk."""
         if self.expected_sha256:
-            digest=hashlib.sha256()
-            with self.path.open('rb') as stream:
-                for block in iter(lambda:stream.read(1024*1024),b''):digest.update(block)
-            if digest.hexdigest()!=self.expected_sha256.lower():raise _invalid('SHA-256 spatial artifact не совпал')
+            if _file_sha256(self.path) != self.expected_sha256.lower():
+                raise _invalid('SHA-256 spatial artifact не совпал')
         manifest=None;summary=None;root=None;mesh=None;counts={};sources=instances=meshes=errors=0
         with tempfile.TemporaryDirectory(prefix='bim-spatial-reader-') as directory:
             with closing(sqlite3.connect(str(Path(directory)/'index.db'))) as index:

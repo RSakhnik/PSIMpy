@@ -14,7 +14,7 @@ def utc(value):
         return None
     fraction = None
     if isinstance(value, str):
-        match = re.search(r'[T ]\d{2}:\d{2}:\d{2}\.(\d+)', value)
+        match = re.search(r'[Tt ](?:\d{2}:\d{2}:\d{2}|\d{6})[.,](\d+)', value)
         if match:
             fraction = match.group(1)
             if len(fraction) > 7:

@@ -7,7 +7,9 @@ from pathlib import Path
 import uuid
 import time
 
-from .bulk import ExportSnapshot, _atomic_json
+from ._transport_identity import artifact_identity
+from ._batch_request import ExportSnapshot
+from ._files import _atomic_json
 from .errors import BimBridgeError, IncompleteResult
 from .types import Condition, element_payload, guid, utc
 
@@ -97,7 +99,7 @@ def export_artifact(client,operation,payload,destination,*,timeout=None,on_statu
     destination=Path(destination)
     destination.parent.mkdir(parents=True,exist_ok=True)
     state_path=destination.with_name(destination.name+'.export.json')
-    identity=hashlib.sha256(json.dumps([client._http.base_url,client._http._token,operation,payload,options],sort_keys=True).encode()).hexdigest()
+    identity=artifact_identity(client._http, operation, payload, options)
     if state_path.exists():
         try:state=json.loads(state_path.read_text(encoding='utf-8'))
         except (ValueError,OSError) as error:raise BimBridgeError('INTEGRITY_ERROR','Состояние export повреждено') from error
@@ -129,12 +131,13 @@ def export_artifact(client,operation,payload,destination,*,timeout=None,on_statu
             metadata=task.metadata()
         except BimBridgeError as error:
             missing=error.code in ('TASK_NOT_FOUND','RESULT_EXPIRED','EXPIRED') or error.status_code in (404,410)
+            failed_transient=error.code in ('TRANSPORT_TIMEOUT','LEASE_EXPIRED')
             partial=destination.with_name(destination.name+'.inprogress')
             download_state=destination.with_name(destination.name+'.download.json')
             # A missing task may be resubmitted only before any result bytes or
             # immutable metadata exist. Never carry partial chunks to a new TaskId.
             pristine=not state.get('Metadata') and not destination.exists() and not partial.exists() and not download_state.exists()
-            if attempt or not missing or not pristine:
+            if attempt or not (missing or failed_transient) or not pristine:
                 raise
             state.pop('TaskId',None)
             state['ClientRequestId']=str(uuid.uuid4())
@@ -183,9 +186,11 @@ def export_artifact(client,operation,payload,destination,*,timeout=None,on_statu
     return ExportArtifact(destination,task.id,metadata,profile)
 
 
-def export_elements(client,model_key,destination,*,part_ids=None,conditions=(),logical_operator='And',
+def export_elements(client,model_key,destination,*,part_ids=None,conditions=(),element_ids=None,logical_operator='And',
                     property_names=None,include_identifiers=True,model_version_utc=None,**options):
-    payload=_selection(model_key,part_ids,conditions,logical_operator,model_version_utc)
+    if element_ids is not None and (part_ids is not None or conditions):
+        raise ValueError('element_ids cannot be combined with part_ids or conditions')
+    payload=_selection(model_key,part_ids,conditions,logical_operator,model_version_utc,element_ids)
     payload.update(PropertyNames=property_names,IncludeIdentifiers=include_identifiers,Gzip=True)
     return export_artifact(client,'export-elements',payload,destination,**options)
 

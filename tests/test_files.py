@@ -1,9 +1,10 @@
 import errno
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from bim_bridge._files import publish
+from bim_bridge._files import _file_sha256, publish
 
 
 class FileTests(unittest.TestCase):
@@ -30,3 +31,21 @@ class FileTests(unittest.TestCase):
                         publish(temp, dest)
             self.assertFalse(dest.exists())
             self.assertTrue(temp.exists())
+
+
+    def test_hash_buffer_boundaries_and_late_corruption(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "data"
+            for size in (0, 12, 8191, 8192, 8193, 1048575, 1048576, 1048577, 2100000):
+                with self.subTest(size=size):
+                    payload = b"x" * size
+                    path.write_bytes(payload)
+                    expected = hashlib.sha256(payload).hexdigest()
+                    self.assertEqual(_file_sha256(path), expected)
+                    if size > 1048576:
+                        with path.open("r+b") as stream:
+                            stream.seek(1048576)
+                            stream.write(b"y")
+                        changed = payload[:1048576] + b"y" + payload[1048577:]
+                        self.assertNotEqual(_file_sha256(path), expected)
+                        self.assertEqual(_file_sha256(path), hashlib.sha256(changed).hexdigest())
