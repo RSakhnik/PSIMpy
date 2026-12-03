@@ -631,6 +631,31 @@ write_properties_csv(
 The long-form CSV includes composite IDs, model version, category, property
 name, type, unit and value. It also retains an ID row for an element without
 properties. A failed batch leaves no completed CSV file.
+Model versions are compared at 100 ns precision after UTC normalization. The
+version cell retains the value supplied with its batch.
+
+### Долговечный экспорт идентификаторов поиска
+
+```python
+from bim_bridge import Condition, export_search
+
+path = export_search(client, model_key, part_ids, conditions=[Condition("Name")],
+                     directory="search-export")
+print(path)
+```
+
+Для возобновления повторите вызов с тем же каталогом и запросом. Функция
+требует `paged-search-v2` и публикует `ids.jsonl` после терминальной страницы.
+Ключ строки состоит из `ModelPartId` и `ElementId`. Удалённый или повреждённый
+JSONL восстанавливается из целого реестра без обращения к серверу. Для другой
+модели, частей, условий или снимка используйте новый каталог.
+
+Каталог должен быть выделенным и находиться на локальной файловой системе
+с блокировками и атомарной заменой файлов. Для переноса достаточно скопировать
+готовый JSONL. Для возобновления сохраняйте весь каталог. Композиция
+`iter_search_complete(..., state_path=...) + write_jsonl(...)` не связывает
+подтверждение поиска с публикацией файла. При низкоуровневой обработке
+потребитель фиксирует данные до продвижения итератора и допускает повтор.
 
 See [recovery boundaries](docs/reliable-operations.md) for required server
 capabilities, durable storage guidance and known limitations.

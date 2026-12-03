@@ -246,13 +246,13 @@ def _batches(elements, size):
         raise ValueError("Размер пакета должен быть положительным")
     iterator = iter(elements)
     while batch := list(itertools.islice(iterator, size)):
-        versions = {e.get('ModelVersionUtc') for e in batch if isinstance(e, dict) and e.get('ModelVersionUtc')}
+        versions = {utc(e['ModelVersionUtc']) for e in batch if isinstance(e, dict) and e.get('ModelVersionUtc')}
         if len(versions) > 1:
             raise BimBridgeError('MODEL_CHANGED', 'Input elements belong to different snapshots', retryable=True)
         yield [dict(element_payload(e), **({'ModelVersionUtc': next(iter(versions))} if versions else {})) for e in batch]
 
 def _batch_snapshot(batch, snapshot):
-    versions = {e.pop('ModelVersionUtc') for e in batch if e.get('ModelVersionUtc')}
+    versions = {utc(e.pop('ModelVersionUtc')) for e in batch if e.get('ModelVersionUtc')}
     if versions:
         snapshot.accept({'ModelVersionUtc': next(iter(versions))})
     return batch
@@ -294,15 +294,21 @@ def iter_relations(client, model_key, elements, *, batch_size=500, include_paren
 
 def write_jsonl(records, destination, *, overwrite=False):
     """Потоковая запись. Неполный результат не публикуется как готовый файл."""
+    return _write_jsonl(records, destination, overwrite=overwrite)
+
+
+def _write_jsonl(records, destination, *, overwrite, before_publish=None, newline=None):
     destination = Path(destination)
     if destination.exists() and not overwrite:
         raise FileExistsError(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temp = tempfile.mkstemp(prefix='.bim-jsonl-', dir=destination.parent)
     try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline=newline) as stream:
             for record in records:
                 stream.write(json.dumps(record, ensure_ascii=False) + '\n')
+        if before_publish is not None:
+            before_publish(Path(temp))
         publish(temp, destination, overwrite)
         return destination
     finally:

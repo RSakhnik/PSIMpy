@@ -7,6 +7,7 @@ import tempfile
 
 from ._files import publish
 from .errors import BimBridgeError, IncompleteResult
+from .types import utc
 
 
 def write_properties_csv(batches, destination, *, overwrite=False):
@@ -29,9 +30,10 @@ def write_properties_csv(batches, destination, *, overwrite=False):
                 current = batch.get('ModelVersionUtc')
                 if not current or batch.get('SnapshotVerified') is False:
                     raise IncompleteResult('Property batch did not confirm model version', batch)
-                if version and current != version:
+                normalized = utc(current)
+                if version and normalized != version:
                     raise BimBridgeError('MODEL_CHANGED', 'Property batch version changed')
-                version = current
+                version = normalized
                 for element in batch.get('Elements') or []:
                     written = False
                     for section in element.get('PropertySets') or []:
@@ -39,14 +41,14 @@ def write_properties_csv(batches, destination, *, overwrite=False):
                             written = True
                             value = prop.get('Value')
                             writer.writerow({'ModelPartId': element['ModelPartId'],
-                                'ElementId': element['ElementId'], 'ModelVersionUtc': version,
+                                'ElementId': element['ElementId'], 'ModelVersionUtc': current,
                                 'Category': section.get('Category'), 'PropertyName': prop.get('Name'),
                                 'ValueType': prop.get('ValueType') or prop.get('Type') or type(value).__name__,
                                 'Unit': prop.get('Unit'), 'Value': value if isinstance(value, (str, int, float, bool))
                                 or value is None else json.dumps(value, ensure_ascii=False)})
                     if not written:
                         writer.writerow({'ModelPartId': element['ModelPartId'],
-                                         'ElementId': element['ElementId'], 'ModelVersionUtc': version})
+                                         'ElementId': element['ElementId'], 'ModelVersionUtc': current})
             stream.flush()
             os.fsync(stream.fileno())
         publish(temporary, destination, overwrite)

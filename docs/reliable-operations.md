@@ -42,6 +42,14 @@ responses only; it has not been exercised against a production BIM model.
   identity includes the connection, credential fingerprint and search/submit
   parameters; changing these inputs requires a fresh state path. Credentials
   themselves are not written to the state file.
+* Use `export_search` to materialize the complete identifier set in JSONL.
+  It commits each page to the existing SQLite ID ledger before advancing the
+  cursor, and publishes only after a verified terminal page. Keep the whole
+  directory on a local filesystem with working process locks and atomic
+  replacement. Repeat the same query to resume or reconstruct the file.
+  The ledger format is scoped to this exporter. Older iterator state still
+  belongs to `iter_search_complete`. External consumers of that iterator
+  must commit their own results before advancing, and tolerate replay.
 * Result metadata may report `ExpiresAtUtc`; `Task.download()` rejects an
   already-expired result before fetching content. The reviewed task-status
   contract does not expose a task TTL, so the client cannot predict task
